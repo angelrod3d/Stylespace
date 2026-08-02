@@ -23,7 +23,7 @@ import {
   setDoc, 
   onSnapshot 
 } from 'firebase/firestore';
-
+const [isSyncing, setIsSyncing] = useState(false);
 const firebaseConfig = typeof __firebase_config !== 'undefined' 
   ? JSON.parse(__firebase_config) 
   : {
@@ -147,23 +147,39 @@ export default function App() {
   }, [clothes, outfits, weeklySchedule]);
 
   useEffect(() => {
-    if (!isFirebaseConfigured) {
-      setIsAuthLoading(false);
-      return;
-    }
-    const initAuth = async () => {
-      // In Canvas preview environments, use the injected token automatically
-      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-        await signInWithCustomToken(auth, __initial_auth_token);
-      }
-    };
-    initAuth();
+    if (!user || !isFirebaseConfigured) return;
     
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setIsAuthLoading(false);
+    setCloudSyncStatus('connecting');
+    const profileDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'data');
+    
+    const unsubscribe = onSnapshot(profileDocRef, (snap) => {
+      if (snap.exists()) {
+        const data = snap.data();
+        
+        // ADD THIS CHECK: Only update state if the database version is actually different
+        // from what we have, preventing the "flicker"
+        if (data.clothes) setClothes(prev => JSON.stringify(prev) !== JSON.stringify(data.clothes) ? data.clothes : prev);
+        if (data.outfits) setOutfits(prev => JSON.stringify(prev) !== JSON.stringify(data.outfits) ? data.outfits : prev);
+        if (data.weeklySchedule) setWeeklySchedule(prev => JSON.stringify(prev) !== JSON.stringify(data.weeklySchedule) ? data.weeklySchedule : prev);
+        
+        setCloudSyncStatus('synced');
+      } else {
+        setDoc(profileDocRef, {
+          clothes: clothes,
+          outfits: outfits,
+          weeklySchedule: weeklySchedule,
+          lastBackup: new Date().toISOString()
+        });
+        setCloudSyncStatus('synced');
+      }
+      setIsCloudLoaded(true);
+    }, (err) => {
+      console.warn("Firestore sync listener error:", err);
+      setCloudSyncStatus('offline');
     });
+
     return () => unsubscribe();
+  }, [user]); // We removed clothes/outfits from the dependency array to avoid loops
   }, []);
 
   const handleGoogleSignIn = async () => {
@@ -186,20 +202,16 @@ export default function App() {
     
     // Using onSnapshot for true real-time multi-device sync
     const unsubscribe = onSnapshot(profileDocRef, (snap) => {
+      // If we are currently the ones pushing data, IGNORE the incoming snapshot
+      if (isSyncing) return; 
+    
       if (snap.exists()) {
         const data = snap.data();
         if (data.clothes) setClothes(data.clothes);
         if (data.outfits) setOutfits(data.outfits);
-        if (data.weeklySchedule) setWeeklySchedule(data.weeklySchedule);
-        setCloudSyncStatus('synced');
-      } else {
-        // First time initialization for this account
-        setDoc(profileDocRef, {
-          clothes: clothes,
-          outfits: outfits,
-          weeklySchedule: weeklySchedule,
-          lastBackup: new Date().toISOString()
-        });
+        // ... etc
+      }
+    });
         setCloudSyncStatus('synced');
       }
       setIsCloudLoaded(true);
@@ -213,24 +225,33 @@ export default function App() {
 
   const pushDataToCloud = async (field, data) => {
     if (!user || !isFirebaseConfigured) return;
+    
+    setIsSyncing(true); // Lock the listener
     const profileDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'data');
     try {
       await setDoc(profileDocRef, { [field]: data, lastBackup: new Date().toISOString() }, { merge: true });
     } catch (err) {
-      console.warn(`Could not sync ${field} to cloud, saved locally.`);
+      console.warn(`Could not sync ${field} to cloud.`);
+    } finally {
+      // Wait a brief moment to let the database settle before unlocking
+      setTimeout(() => setIsSyncing(false), 1000); 
     }
   };
 
   const handleAddClothing = (newItemsPayload) => {
     const payloadsArray = Array.isArray(newItemsPayload) ? newItemsPayload : [newItemsPayload];
     const generatedItems = payloadsArray.map(payload => ({ ...payload, id: generateId() }));
+    
+    // 1. Update the local state immediately
     const nextClothes = [...clothes, ...generatedItems];
-    setClothes(nextClothes);
+    setClothes(nextClothes); 
+    
+    // 2. Then push to cloud
     pushDataToCloud('clothes', nextClothes);
+    
     setIsAddModalOpen(false);
-    triggerToast(`Successfully added ${generatedItems.length} new item${generatedItems.length > 1 ? 's' : ''} to your closet.`);
+    triggerToast(`Successfully added ${generatedItems.length} new item${generatedItems.length > 1 ? 's' : ''}.`);
   };
-
   const handleUpdateClothing = (updatedItem) => {
     const nextClothes = clothes.map(c => c.id === updatedItem.id ? updatedItem : c);
     setClothes(nextClothes);
@@ -266,7 +287,7 @@ export default function App() {
     pushDataToCloud('clothes', nextClothes);
   };
 
-  const handleSaveOutfit = () => {
+  const handleSaveOutfit = async () => {
     const items = currentOutfit?.items || [];
     if (items.length === 0) {
       triggerToast('Please add items to compose your outfit!', 'info');
@@ -282,6 +303,18 @@ export default function App() {
       nextOutfits = [...outfits, { ...currentOutfit, id: newId, rating: 5, notes: 'Stitch look created on StyleSpace.' }];
       triggerToast('New look added to your collection!');
     }
+
+    // 1. Update State FIRST
+    setOutfits(nextOutfits);
+    
+    // 2. Await the cloud sync to finish before resetting the UI
+    await pushDataToCloud('outfits', nextOutfits);
+    
+    // 3. Only reset UI after the data is safely on the server
+    setEditingOutfitId(null);
+    setCurrentOutfit({ category: 'Casual', items: [] });
+    setActiveTab('collection');
+  };
 
     setOutfits(nextOutfits);
     pushDataToCloud('outfits', nextOutfits);
